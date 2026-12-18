@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod memtable_conformance {
-    use ontos::db::{Entry, MemTable, SortedStore};
+    use logos::db::{Entry, MemTable, SortedStore};
 
     fn write_then_read<S: SortedStore<String, u32>>(mut m: MemTable<String, u32, S>) {
         m.write("apple".into(), 1);
@@ -32,9 +32,18 @@ mod memtable_conformance {
         assert_eq!(
             items,
             vec![
-                Entry { key: "apple".into(), value: 1 },
-                Entry { key: "banana".into(), value: 2 },
-                Entry { key: "cherry".into(), value: 3 },
+                Entry {
+                    key: "apple".into(),
+                    value: 1
+                },
+                Entry {
+                    key: "banana".into(),
+                    value: 2
+                },
+                Entry {
+                    key: "cherry".into(),
+                    value: 3
+                },
             ]
         );
     }
@@ -65,17 +74,29 @@ mod memtable_conformance {
         }
 
         #[test]
-        fn test_write_then_read() { write_then_read(make()); }
+        fn test_write_then_read() {
+            write_then_read(make());
+        }
         #[test]
-        fn test_overwrite() { overwrite(make()); }
+        fn test_overwrite() {
+            overwrite(make());
+        }
         #[test]
-        fn test_read_miss() { read_miss(make()); }
+        fn test_read_miss() {
+            read_miss(make());
+        }
         #[test]
-        fn test_items_sorted() { items_sorted(make()); }
+        fn test_items_sorted() {
+            items_sorted(make());
+        }
         #[test]
-        fn test_capacity_tracking() { capacity_tracking(make()); }
+        fn test_capacity_tracking() {
+            capacity_tracking(make());
+        }
         #[test]
-        fn test_clear_resets() { clear_resets(make()); }
+        fn test_clear_resets() {
+            clear_resets(make());
+        }
     }
 
     mod skiplist {
@@ -87,16 +108,28 @@ mod memtable_conformance {
         }
 
         #[test]
-        fn test_write_then_read() { write_then_read(make()); }
+        fn test_write_then_read() {
+            write_then_read(make());
+        }
         #[test]
-        fn test_overwrite() { overwrite(make()); }
+        fn test_overwrite() {
+            overwrite(make());
+        }
         #[test]
-        fn test_read_miss() { read_miss(make()); }
+        fn test_read_miss() {
+            read_miss(make());
+        }
         #[test]
-        fn test_items_sorted() { items_sorted(make()); }
+        fn test_items_sorted() {
+            items_sorted(make());
+        }
         #[test]
-        fn test_capacity_tracking() { capacity_tracking(make()); }
+        fn test_capacity_tracking() {
+            capacity_tracking(make());
+        }
         #[test]
-        fn test_clear_resets() { clear_resets(make()); }
+        fn test_clear_resets() {
+            clear_resets(make());
+        }
     }
 }

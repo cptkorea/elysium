@@ -1,1 +1,1 @@
-mod ontos;
+mod logos;
