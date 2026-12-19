@@ -1,101 +1,73 @@
 #[cfg(test)]
 mod memtable_conformance {
-    use logos::memtable::{Entry, MemTable};
+    use logos::driver::Driver;
+    use tempfile::TempDir;
 
-    fn write_then_read(mut m: MemTable) {
-        m.write("apple".into(), 1);
-        m.write("banana".into(), 2);
-        m.write("cherry".into(), 3);
-
-        assert_eq!(m.read("apple"), Some(&1));
-        assert_eq!(m.read("banana"), Some(&2));
-        assert_eq!(m.read("cherry"), Some(&3));
+    /// Opens a `Driver` in a fresh temporary directory. The `TempDir` must be
+    /// kept alive for the test's duration; dropping it deletes the directory.
+    fn open_driver(capacity: Option<usize>) -> (TempDir, Driver) {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let driver =
+            Driver::new(capacity, dir.path().to_path_buf()).expect("failed to open driver");
+        (dir, driver)
     }
 
-    fn overwrite(mut m: MemTable) {
-        m.write("apple".into(), 1);
-        m.write("apple".into(), 5);
+    #[tokio::test]
+    async fn write_then_read() {
+        let (_dir, mut d) = open_driver(None);
+        let key_values = [("apple", 1), ("banana", 2), ("cherry", 3)];
 
-        assert_eq!(m.read("apple"), Some(&5));
+        for &(key, value) in key_values.iter() {
+            let res = d.write(key.into(), value).await;
+            assert!(res.is_ok());
+        }
+
+        for &(key, expected) in key_values.iter() {
+            let res = d.read(key).await.expect("driver failed to read key");
+            assert_eq!(expected, res.unwrap());
+        }
     }
 
-    fn read_miss(m: MemTable) {
-        assert_eq!(m.read("ghost"), None);
+    #[tokio::test]
+    async fn overwrite() {
+        let (_dir, mut d) = open_driver(None);
+        d.write("apple".into(), 1)
+            .await
+            .expect("failed to write apple, 1");
+        d.write("apple".into(), 5)
+            .await
+            .expect("failed to write apple, 5");
+
+        let v = d.read("apple").await.expect("failed to read key=apple");
+        assert_eq!(v, Some(5));
     }
 
-    fn items_sorted(mut m: MemTable) {
-        m.write("cherry".into(), 3);
-        m.write("apple".into(), 1);
-        m.write("banana".into(), 2);
+    #[tokio::test]
+    async fn read_miss() {
+        let (_dir, mut d) = open_driver(None);
+        d.write("apple".into(), 1)
+            .await
+            .expect("failed to write apple, 1");
 
-        let items = m.items();
-        assert_eq!(
-            items,
-            vec![
-                Entry {
-                    key: "apple".into(),
-                    value: 1
-                },
-                Entry {
-                    key: "banana".into(),
-                    value: 2
-                },
-                Entry {
-                    key: "cherry".into(),
-                    value: 3
-                },
-            ]
-        );
+        let v = d.read("ghost").await.expect("failed to read key=ghost");
+        assert_eq!(v, None);
     }
 
-    fn capacity_tracking(mut m: MemTable) {
-        assert!(!m.at_capacity());
-        for i in 0..5 {
-            m.write(i.to_string(), i);
-        }
-        assert!(m.at_capacity());
-    }
+    #[tokio::test]
+    async fn capacity_test() {
+        let capacity: u32 = 10;
+        let (_dir, mut d) = open_driver(Some(capacity as usize));
 
-    fn clear_resets(mut m: MemTable) {
-        m.write("apple".into(), 1);
-        m.write("banana".into(), 2);
-        m.clear();
-
-        assert_eq!(m.read("apple"), None);
-        assert_eq!(m.read("banana"), None);
-        assert!(!m.at_capacity());
-    }
-
-    mod btreemap {
-        use super::*;
-
-        fn make() -> MemTable {
-            MemTable::with_capacity(5)
+        for i in 1..=(capacity + 1) {
+            let key = format!("k{i}");
+            let res = d.write(key.clone(), i).await;
+            assert!(res.is_ok(), "failed to write {} to database", &key);
         }
 
-        #[test]
-        fn test_write_then_read() {
-            write_then_read(make());
-        }
-        #[test]
-        fn test_overwrite() {
-            overwrite(make());
-        }
-        #[test]
-        fn test_read_miss() {
-            read_miss(make());
-        }
-        #[test]
-        fn test_items_sorted() {
-            items_sorted(make());
-        }
-        #[test]
-        fn test_capacity_tracking() {
-            capacity_tracking(make());
-        }
-        #[test]
-        fn test_clear_resets() {
-            clear_resets(make());
+        for i in 1..=(capacity + 1) {
+            let key = format!("k{i}");
+            let v = d.read(&key).await.expect("failed to read key");
+            assert_eq!(i, v.expect("value missing after read"));
         }
     }
 

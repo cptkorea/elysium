@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
+use std::{fs, fs::File};
 
 use crate::Error;
 use crate::memtable::{Entry, MemTable};
@@ -22,23 +23,34 @@ impl SSTable {
     pub fn into_bytes(&self) -> Result<Vec<u8>, Error> {
         bincode::serialize(self).map_err(|_| Error::BincodeError)
     }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        bincode::deserialize(&bytes).map_err(|_| Error::BincodeError)
+    }
 }
 
 pub struct Driver {
     master: MemTable,
+    data_dir: PathBuf,
     offset: usize,
 }
 
 impl Driver {
-    pub fn new() -> Self {
-        Self {
-            master: MemTable::new(),
-            offset: 0,
-        }
-    }
-}
+    pub fn new(memtable_capacity: Option<usize>, data_dir: PathBuf) -> Result<Self, Error> {
+        let mem_table = match memtable_capacity {
+            Some(c) => MemTable::with_capacity(c),
+            None => MemTable::new(),
+        };
 
-impl Driver {
+        fs::create_dir_all(&data_dir)?;
+
+        Ok(Self {
+            master: mem_table,
+            data_dir,
+            offset: 0,
+        })
+    }
+
     pub async fn write(&mut self, key: String, value: u32) -> Result<(), Error> {
         if self.master.at_capacity() {
             self.flush_table().await?;
@@ -52,49 +64,44 @@ impl Driver {
         self.master.clear();
 
         let bytes = sst.into_bytes()?;
-        let offset = self.offset;
-        self.offset += 1;
+        let path = self.sst_path(self.offset);
+        let mut file = File::create(path)?;
+        file.write_all(&bytes)?;
 
-        tokio::task::spawn(async move {
-            let _ = write_sst(offset, bytes);
-        });
+        self.offset += 1;
+        self.master.clear();
 
         Ok(())
     }
-}
 
-fn write_sst(offset: usize, bytes: Vec<u8>) -> Result<(), Error> {
-    let path = format!("logos/{}.sst", offset);
-    let mut file = File::create(path)?;
-    file.write_all(&bytes)?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[tokio::test]
-    async fn memtable_capacity() {
-        let mut driver = Driver {
-            master: MemTable::with_capacity(10),
-            offset: 0,
-        };
-
-        for i in 0..10 {
-            driver.write(i.to_string(), i).await.unwrap();
+    pub async fn read(&mut self, key: &str) -> Result<Option<u32>, Error> {
+        match self.master.get(key) {
+            Some(v) => Ok(Some(*v)),
+            None => {
+                for i in (0..self.offset).rev() {
+                    let entries = self.read_sst(i)?;
+                    for entry in entries {
+                        if &entry.key == key {
+                            return Ok(Some(entry.value));
+                        }
+                    }
+                }
+                Ok(None)
+            }
         }
+    }
 
-        assert!(driver.master.at_capacity());
+    fn sst_path(&self, i: usize) -> PathBuf {
+        let mut sst_file = self.data_dir.clone();
+        sst_file.push(format!("{}.sst", i));
 
-        driver.write(String::from("11"), 11).await.unwrap();
+        sst_file
+    }
 
-        assert_eq!(
-            driver.master.items(),
-            vec![Entry {
-                key: String::from("11"),
-                value: 11,
-            }]
-        )
+    fn read_sst(&self, i: usize) -> Result<Vec<Entry>, Error> {
+        let ss_path = self.sst_path(i);
+
+        let bytes = fs::read(&ss_path)?;
+        Ok(SSTable::from_bytes(bytes)?.entries)
     }
 }
