@@ -1,16 +1,35 @@
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write;
 
-use crate::db::{MemTable, SSTable, SortedStore};
 use crate::Error;
+use crate::memtable::{Entry, MemTable};
 
-pub struct Driver<S: SortedStore<String, u32> = BTreeMap<String, u32>> {
-    master: MemTable<String, u32, S>,
+#[derive(Deserialize, Serialize)]
+struct SSTable {
+    entries: Vec<Entry>,
+}
+
+impl From<&MemTable> for SSTable {
+    fn from(value: &MemTable) -> Self {
+        SSTable {
+            entries: value.items(),
+        }
+    }
+}
+
+impl SSTable {
+    pub fn into_bytes(&self) -> Result<Vec<u8>, Error> {
+        bincode::serialize(self).map_err(|_| Error::BincodeError)
+    }
+}
+
+pub struct Driver {
+    master: MemTable,
     offset: usize,
 }
 
-impl Driver<BTreeMap<String, u32>> {
+impl Driver {
     pub fn new() -> Self {
         Self {
             master: MemTable::new(),
@@ -19,14 +38,7 @@ impl Driver<BTreeMap<String, u32>> {
     }
 }
 
-impl<S: SortedStore<String, u32>> Driver<S> {
-    pub fn with_memtable(memtable: MemTable<String, u32, S>) -> Self {
-        Self {
-            master: memtable,
-            offset: 0,
-        }
-    }
-
+impl Driver {
     pub async fn write(&mut self, key: String, value: u32) -> Result<(), Error> {
         if self.master.at_capacity() {
             self.flush_table().await?;
@@ -60,8 +72,6 @@ fn write_sst(offset: usize, bytes: Vec<u8>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod test {
-    use crate::db::Entry;
-
     use super::*;
 
     #[tokio::test]

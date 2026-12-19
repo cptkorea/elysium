@@ -1,33 +1,20 @@
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
-
-use crate::Error;
-pub use crate::sorted_store::SortedStore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const DEFAULT_CAPACITY: usize = 10_000;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Entry {
     pub key: String,
     pub value: u32,
 }
 
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key.eq(&other.key)
-    }
-}
-
-pub struct MemTable<K: Ord, V, S: SortedStore<K, V> = BTreeMap<K, V>> {
-    items: S,
-    size: usize,
+pub struct MemTable {
+    items: BTreeMap<String, u32>,
     capacity: usize,
-    _key: std::marker::PhantomData<K>,
-    _value: std::marker::PhantomData<V>,
 }
 
-impl<K: Ord, V> MemTable<K, V, BTreeMap<K, V>> {
+impl MemTable {
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
     }
@@ -35,52 +22,46 @@ impl<K: Ord, V> MemTable<K, V, BTreeMap<K, V>> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             items: BTreeMap::new(),
-            size: 0,
             capacity,
-            _key: std::marker::PhantomData,
-            _value: std::marker::PhantomData,
         }
     }
-}
 
-impl<K: Ord, V, S: SortedStore<K, V>> MemTable<K, V, S> {
-    pub fn with_store(capacity: usize, store: S) -> Self {
+    pub fn with_store(capacity: usize, store: BTreeMap<String, u32>) -> Self {
         Self {
             items: store,
-            size: 0,
             capacity,
-            _key: std::marker::PhantomData,
-            _value: std::marker::PhantomData,
         }
     }
 
-    pub fn write(&mut self, key: K, value: V) {
+    pub fn write(&mut self, key: String, value: u32) {
         self.items.insert(key, value);
-        self.size += 1;
     }
 
-    pub fn read<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
+    pub fn read(&self, key: &str) -> Option<&u32> {
         self.items.get(key)
     }
 
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn at_capacity(&self) -> bool {
-        self.size >= self.capacity
+        self.len() >= self.capacity
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
-        self.size = 0;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &u32)> {
+        self.items.iter()
     }
 }
 
-impl<S: SortedStore<String, u32>> MemTable<String, u32, S> {
+impl MemTable {
     pub fn items(&self) -> Vec<Entry> {
         self.items
-            .iter_sorted()
+            .iter()
             .map(|(k, v)| Entry {
                 key: k.to_owned(),
                 value: v.to_owned(),
@@ -89,36 +70,17 @@ impl<S: SortedStore<String, u32>> MemTable<String, u32, S> {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct SSTable {
-    entries: Vec<Entry>,
-}
-
-impl<S: SortedStore<String, u32>> From<&MemTable<String, u32, S>> for SSTable {
-    fn from(value: &MemTable<String, u32, S>) -> Self {
-        SSTable {
-            entries: value.items(),
-        }
-    }
-}
-
-impl SSTable {
-    pub fn into_bytes(&self) -> Result<Vec<u8>, Error> {
-        bincode::serialize(self).map_err(|_| Error::BincodeError)
-    }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
 
-    fn write<S: SortedStore<String, u32>>(m: &mut MemTable<String, u32, S>, key: &str, value: u32) {
+    fn write(m: &mut MemTable, key: &str, value: u32) {
         m.write(String::from(key), value);
     }
 
     #[test]
     fn simple_read_write() {
-        let mut m: MemTable<String, u32> = MemTable::new();
+        let mut m: MemTable = MemTable::new();
         write(&mut m, "apple", 1);
         write(&mut m, "banana", 2);
         write(&mut m, "cactus", 3);
@@ -137,7 +99,7 @@ mod test {
 
     #[test]
     fn items() {
-        let mut m: MemTable<String, u32> = MemTable::new();
+        let mut m: MemTable = MemTable::new();
         write(&mut m, "apple", 1);
         write(&mut m, "banana", 2);
         write(&mut m, "cactus", 3);

@@ -1,9 +1,9 @@
 use thiserror::Error;
 
-pub mod db;
 pub mod driver;
-#[path = "sorted-store.rs"]
-pub mod sorted_store;
+pub mod memtable;
+// #[path = "sorted-store.rs"]
+// pub mod sorted_store;
 
 #[derive(Debug, Error)]
 pub enum Error {
