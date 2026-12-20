@@ -47,7 +47,6 @@ mod memtable_conformance {
                 .expect("driver failed to read key");
 
             let v = d.read(key).await.expect("failed to read key");
-            println!("key={key}, v={v:?}");
             assert!(v.is_none());
         }
     }
