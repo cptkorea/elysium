@@ -56,15 +56,18 @@ impl Driver {
     }
 
     pub async fn write(&mut self, key: String, value: u32) -> Result<(), Error> {
+        self.master.put(key, value);
         if self.master.at_capacity() {
             self.flush_table().await?;
         }
-        self.master.put(key, value);
         Ok(())
     }
 
     pub async fn delete(&mut self, key: String) -> Result<(), Error> {
         self.master.delete(key);
+        if self.master.at_capacity() {
+            self.flush_table().await?;
+        }
         Ok(())
     }
 
@@ -85,18 +88,17 @@ impl Driver {
 
     pub async fn read(&mut self, key: &str) -> Result<Option<u32>, Error> {
         match self.master.get(key) {
-            Some(v) => match v {
-                Value::Put(v) => Ok(Some(v)),
-                Value::Delete => Ok(None),
-            },
+            Some(Value::Put(v)) => Ok(Some(v)),
+            Some(Value::Delete) => Ok(None),
             None => {
                 for i in (0..self.offset).rev() {
                     let entries = self.read_sst(i)?;
                     for entry in entries {
                         if &entry.key == key {
-                            if let Value::Put(p) = entry.value {
-                                return Ok(Some(p));
-                            }
+                            return Ok(match entry.value {
+                                Value::Put(p) => Some(p),
+                                Value::Delete => None,
+                            });
                         }
                     }
                 }

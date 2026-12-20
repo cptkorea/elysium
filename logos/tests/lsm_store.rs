@@ -52,6 +52,18 @@ mod memtable_conformance {
     }
 
     #[tokio::test]
+    async fn delete_survives_flush() {
+        let (_dir, mut d) = open_driver(None);
+        d.write("apple".into(), 1).await.unwrap();
+        d.flush_table().await.unwrap();
+        d.delete("apple".into()).await.unwrap();
+        d.flush_table().await.unwrap(); // 1.sst: apple = Delete
+        // MemTable is empty, so this read must find the tombstone in 1.sst
+        // and stop before reaching the older value in 0.sst.
+        assert_eq!(d.read("apple").await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn overwrite() {
         let (_dir, mut d) = open_driver(None);
         d.write("apple".into(), 1)
