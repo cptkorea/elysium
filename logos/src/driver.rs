@@ -6,6 +6,8 @@ use std::{fs, fs::File};
 use crate::Error;
 use crate::memtable::{Entry, MemTable};
 
+use bon::bon;
+
 #[derive(Deserialize, Serialize)]
 struct SSTable {
     entries: Vec<Entry>,
@@ -35,12 +37,14 @@ pub struct Driver {
     offset: usize,
 }
 
+#[bon]
 impl Driver {
-    pub fn new(memtable_capacity: Option<usize>, data_dir: PathBuf) -> Result<Self, Error> {
-        let mem_table = match memtable_capacity {
-            Some(c) => MemTable::with_capacity(c),
-            None => MemTable::new(),
-        };
+    #[builder]
+    pub fn new(
+        #[builder(default = 10_000)] memtable_capacity: usize,
+        data_dir: PathBuf,
+    ) -> Result<Self, Error> {
+        let mem_table = MemTable::builder().capacity(memtable_capacity).build();
 
         fs::create_dir_all(&data_dir)?;
 

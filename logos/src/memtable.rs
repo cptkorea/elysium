@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use bon::bon;
+
 const DEFAULT_CAPACITY: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -14,12 +16,10 @@ pub struct MemTable {
     capacity: usize,
 }
 
+#[bon]
 impl MemTable {
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY)
-    }
-
-    pub fn with_capacity(capacity: usize) -> Self {
+    #[builder]
+    pub fn new(#[builder(default=DEFAULT_CAPACITY)] capacity: usize) -> Self {
         Self {
             items: BTreeMap::new(),
             capacity,

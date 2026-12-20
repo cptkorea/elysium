@@ -7,8 +7,11 @@ mod memtable_conformance {
     /// kept alive for the test's duration; dropping it deletes the directory.
     fn open_driver(capacity: Option<usize>) -> (TempDir, Driver) {
         let dir = TempDir::new().expect("failed to create temp dir");
-        let driver =
-            Driver::new(capacity, dir.path().to_path_buf()).expect("failed to open driver");
+        let driver = Driver::builder()
+            .data_dir(dir.path().to_path_buf())
+            .maybe_memtable_capacity(capacity)
+            .build()
+            .expect("failed to open driver");
         (dir, driver)
     }
 
