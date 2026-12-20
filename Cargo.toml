@@ -1,3 +1,19 @@
 [workspace]
+resolver = "3"
+members = ["elysium-common", "logos"]
 
-members = ["elysium-common", "ontos", "integration_tests"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+elysium-common = { path = "elysium-common" }
+logos = { path = "logos" }
+
+# External Dependencies
+bincode = "1.3.3"
+bon = "3.11.0"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.27.0"
+thiserror = "1.0.49"
+tokio = { version = "1.32", features = ["rt", "rt-multi-thread", "macros"] }
