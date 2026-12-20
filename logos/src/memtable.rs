@@ -8,11 +8,17 @@ const DEFAULT_CAPACITY: usize = 10_000;
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Entry {
     pub key: String,
-    pub value: u32,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub enum Value {
+    Put(u32),
+    Delete,
 }
 
 pub struct MemTable {
-    items: BTreeMap<String, u32>,
+    items: BTreeMap<String, Value>,
     capacity: usize,
 }
 
@@ -26,19 +32,16 @@ impl MemTable {
         }
     }
 
-    pub fn with_store(capacity: usize, store: BTreeMap<String, u32>) -> Self {
-        Self {
-            items: store,
-            capacity,
-        }
+    pub fn put(&mut self, key: String, value: u32) {
+        self.items.insert(key, Value::Put(value));
     }
 
-    pub fn write(&mut self, key: String, value: u32) {
-        self.items.insert(key, value);
+    pub fn delete(&mut self, key: String) {
+        self.items.insert(key, Value::Delete);
     }
 
-    pub fn get(&self, key: &str) -> Option<&u32> {
-        self.items.get(key)
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.items.get(key).map(|v| v.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -54,11 +57,12 @@ impl MemTable {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &u32)> {
-        self.items.iter()
+        self.items.iter().filter_map(|(k, v)| match v {
+            Value::Put(v) => Some((k, v)),
+            Value::Delete => None,
+        })
     }
-}
 
-impl MemTable {
     pub fn items(&self) -> Vec<Entry> {
         self.items
             .iter()

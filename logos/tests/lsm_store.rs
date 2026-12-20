@@ -32,6 +32,27 @@ mod memtable_conformance {
     }
 
     #[tokio::test]
+    async fn write_then_delete() {
+        let (_dir, mut d) = open_driver(Some(2)); // use a small capacity to test deletions are durable
+        let key_values = [("apple", 1), ("banana", 2), ("cherry", 3)];
+
+        for &(key, value) in key_values.iter() {
+            let res = d.write(key.into(), value).await;
+            assert!(res.is_ok());
+        }
+
+        for &(key, _) in key_values.iter() {
+            d.delete(key.into())
+                .await
+                .expect("driver failed to read key");
+
+            let v = d.read(key).await.expect("failed to read key");
+            println!("key={key}, v={v:?}");
+            assert!(v.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn overwrite() {
         let (_dir, mut d) = open_driver(None);
         d.write("apple".into(), 1)

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::{fs, fs::File};
 
 use crate::Error;
-use crate::memtable::{Entry, MemTable};
+use crate::memtable::{Entry, MemTable, Value};
 
 use bon::bon;
 
@@ -59,7 +59,12 @@ impl Driver {
         if self.master.at_capacity() {
             self.flush_table().await?;
         }
-        self.master.write(key, value);
+        self.master.put(key, value);
+        Ok(())
+    }
+
+    pub async fn delete(&mut self, key: String) -> Result<(), Error> {
+        self.master.delete(key);
         Ok(())
     }
 
@@ -80,13 +85,18 @@ impl Driver {
 
     pub async fn read(&mut self, key: &str) -> Result<Option<u32>, Error> {
         match self.master.get(key) {
-            Some(v) => Ok(Some(*v)),
+            Some(v) => match v {
+                Value::Put(v) => Ok(Some(v)),
+                Value::Delete => Ok(None),
+            },
             None => {
                 for i in (0..self.offset).rev() {
                     let entries = self.read_sst(i)?;
                     for entry in entries {
                         if &entry.key == key {
-                            return Ok(Some(entry.value));
+                            if let Value::Put(p) = entry.value {
+                                return Ok(Some(p));
+                            }
                         }
                     }
                 }
