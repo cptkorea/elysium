@@ -1,21 +1,9 @@
-use serde::{Deserialize, Serialize};
+use crate::{Entry, Value};
 use std::collections::BTreeMap;
 
 use bon::bon;
 
 const DEFAULT_CAPACITY: usize = 10_000;
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct Entry {
-    pub key: String,
-    pub value: Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub enum Value {
-    Put(u32),
-    Delete,
-}
 
 pub struct MemTable {
     items: BTreeMap<String, Value>,

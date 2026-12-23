@@ -1,9 +1,24 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod codec;
 pub mod driver;
 pub mod memtable;
+mod wal;
 // #[path = "sorted-store.rs"]
 // pub mod sorted_store;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Entry {
+    pub key: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub enum Value {
+    Put(u32),
+    Delete,
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
