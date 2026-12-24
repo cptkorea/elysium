@@ -3,6 +3,7 @@ use thiserror::Error;
 
 mod codec;
 pub mod driver;
+mod layout;
 pub mod memtable;
 mod wal;
 // #[path = "sorted-store.rs"]
