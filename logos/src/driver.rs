@@ -108,10 +108,8 @@ impl Driver {
         }
 
         // 3. Replay all pending WALs in ascending order by writing to MemTable, then flushing
-        fn replay_wal(path: &Path, records: Vec<Entry>, memtable_capacity: usize) -> MemTable {
+        fn replay_wal(records: Vec<Entry>, memtable_capacity: usize) -> MemTable {
             let mut memtable = MemTable::builder().capacity(memtable_capacity).build();
-            tracing::debug!(path=%path.display(), records = records.len(), "replaying WAL");
-
             for entry in records {
                 if let Value::Put(v) = entry.value {
                     memtable.put(entry.key, v);
@@ -119,7 +117,6 @@ impl Driver {
                     memtable.delete(entry.key);
                 }
             }
-
             memtable
         }
 
@@ -129,14 +126,16 @@ impl Driver {
                 for &lsn in older {
                     let w_path = layout.wal_path(lsn);
                     let records = WriteAheadLog::recover(&w_path)?.records;
-                    let new_memtable = replay_wal(&w_path, records, memtable_capacity);
+                    tracing::debug!(path=%w_path.display(), records = records.len(), "replaying non-persisted WAL");
+                    let new_memtable = replay_wal(records, memtable_capacity);
                     flush_memtable(&layout, &new_memtable, lsn)?
                 }
 
                 // Reload most-recent WAL as the new master MemTable
                 let newest_path = layout.wal_path(newest);
                 let (wal, records) = WriteAheadLog::reopen(&newest_path)?;
-                master = replay_wal(&newest_path, records, memtable_capacity);
+                tracing::debug!(path=%newest_path.display(), records = records.len(), "replaying latest WAL");
+                master = replay_wal(records, memtable_capacity);
                 (wal, newest)
             }
             None => {
@@ -186,6 +185,12 @@ impl Driver {
         Ok(())
     }
 
+    /// Handles driver state at capacity
+    ///
+    /// 1. Opens new write ahead log for next memtable
+    /// 2. Flushes the current master memtable to disk
+    /// 3. Clears the current memtable
+    /// 4. Reaps the old WAL file
     pub async fn flush_table(&mut self) -> Result<(), Error> {
         let next_lsn = self.lsn + 1;
         let next_wal_path = self.layout.wal_path(next_lsn);
@@ -198,6 +203,7 @@ impl Driver {
         self.wal = next_wal;
         self.lsn = next_lsn;
         self.master.clear();
+
         if let Err(err) = fs::remove_file(&old_wal_path) {
             tracing::warn!(path = %old_wal_path.display(), %err, "unable to remove flushed WAL");
         }
