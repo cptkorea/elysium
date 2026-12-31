@@ -153,7 +153,7 @@ mod memtable_conformance {
 /// crash: every append is fsynced, so nothing acknowledged is lost on drop.
 ///
 /// Crash states are built by editing the data directory directly, so these
-/// tests rely on the on-disk naming scheme (`{lsn:06}.wal`, `.sst`, `.sst.tmp`).
+/// tests rely on the on-disk naming scheme (`{file_id:06}.wal`, `.sst`, `.sst.tmp`).
 #[cfg(test)]
 mod recovery {
     use super::*;
@@ -190,7 +190,7 @@ mod recovery {
     }
 
     #[tokio::test]
-    async fn flushed_data_survives_restart_and_lsns_continue() {
+    async fn flushed_data_survives_restart_and_file_ids_continue() {
         let dir = TempDir::new().unwrap();
         {
             // Capacity 2: k1..k4 flush to two SSTables, k5 stays in the WAL.
@@ -201,7 +201,7 @@ mod recovery {
         }
         {
             // k6 fills the recovered memtable and forces a flush at the
-            // recovered LSN, which must not clobber an existing SSTable.
+            // recovered file ID, which must not clobber an existing SSTable.
             let mut d = open_at(dir.path(), Some(2));
             d.write("k6".into(), 6).await.unwrap();
         }

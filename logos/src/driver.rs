@@ -10,45 +10,21 @@
 //!
 //! Opening a `Driver` always starts with an empty memtable and offset `0`.
 //! Existing SSTables in `data_dir` are left on disk and ignored.
-use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 
-use crate::layout::{DirListing, Layout, Lsn};
+use crate::layout::{DataDir, DirListing, FileId};
 use crate::memtable::MemTable;
+use crate::sst::SSTable;
 use crate::wal::WriteAheadLog;
-use crate::{Entry, Error, Value, codec};
+use crate::{Entry, Error, Value};
 
 use bon::bon;
-
-#[derive(Deserialize, Serialize)]
-struct SSTable {
-    entries: Vec<Entry>,
-}
-
-impl From<&MemTable> for SSTable {
-    fn from(value: &MemTable) -> Self {
-        SSTable {
-            entries: value.items(),
-        }
-    }
-}
-
-impl SSTable {
-    pub fn into_bytes(&self) -> Result<Vec<u8>, Error> {
-        codec::encode(self)
-    }
-
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        codec::decode(&bytes)
-    }
-}
 
 pub struct Driver {
     master: MemTable,
     wal: WriteAheadLog,
-    layout: Layout,
-    lsn: Lsn,
+    data_dir: DataDir,
+    file_id: FileId,
 }
 
 #[bon]
@@ -63,49 +39,39 @@ impl Driver {
         #[builder(default = 10_000)] memtable_capacity: usize,
         data_dir: &Path,
     ) -> Result<Self, Error> {
-        let layout = Layout::open(data_dir)?;
-        let (latest_lsn, master, wal) = Self::recover(&layout, memtable_capacity)?;
+        let store = DataDir::open(data_dir)?;
+        let (latest_file_id, master, wal) = Self::recover(&store, memtable_capacity)?;
 
         Ok(Self {
             master,
             wal,
-            layout,
-            lsn: latest_lsn,
+            data_dir: store,
+            file_id: latest_file_id,
         })
     }
 
     /// Startup operation that synchronizes and reconciles state persisted on disk
-    /// 1. Scan directory to collect sst, wals, and tmp sst files
-    /// 2. Delete stale WAL files that have already been flushed + uncommitted tmp sst files
+    /// 1. Scan directory to collect ssts and wals
+    /// 2. Delete stale WAL files that have already been flushed + uncommitted tmp files
     /// 3. Replay remaining WAL files in ascending order
     fn recover(
-        layout: &Layout,
+        store: &DataDir,
         memtable_capacity: usize,
-    ) -> Result<(Lsn, MemTable, WriteAheadLog), Error> {
-        // 1. Scan directory and collect SST, WAL, and tmp SST files
-        let DirListing {
-            ssts,
-            wals,
-            sst_tmps,
-        } = layout.scan()?;
+    ) -> Result<(FileId, MemTable, WriteAheadLog), Error> {
+        // 1. Scan directory and collect SST and WAL files
+        let DirListing { ssts, wals } = store.scan()?;
 
         // 2. Find .wal files that have not been flushed to disk
-        let (stale, pending): (Vec<Lsn>, Vec<Lsn>) = wals
+        let (stale, pending): (Vec<FileId>, Vec<FileId>) = wals
             .into_iter()
-            .partition(|lsn| ssts.binary_search(lsn).is_ok());
+            .partition(|file_id| ssts.binary_search(file_id).is_ok());
 
-        for lsn in stale {
-            let wal_path = layout.wal_path(lsn);
-            if let Err(err) = fs::remove_file(&wal_path) {
-                tracing::error!(path = %wal_path.display(), "unable to remove stale WAL file {err:?}");
+        for file_id in stale {
+            if let Err(err) = store.remove_wal(file_id) {
+                tracing::error!(file_id, %err, "unable to remove stale WAL");
             }
         }
-
-        for tmp_file in sst_tmps {
-            if let Err(err) = fs::remove_file(&tmp_file) {
-                tracing::error!(path=%tmp_file.display(), "unable to remove .sst.tmp file {err:?}");
-            }
-        }
+        store.remove_tmp_files()?;
 
         // 3. Replay all pending WALs in ascending order by writing to MemTable, then flushing
         fn replay_wal(records: Vec<Entry>, memtable_capacity: usize) -> MemTable {
@@ -121,32 +87,34 @@ impl Driver {
         }
 
         let mut master = MemTable::builder().capacity(memtable_capacity).build();
-        let (wal, latest_lsn) = match pending.split_last() {
+        let (wal, latest_file_id) = match pending.split_last() {
             Some((&newest, older)) => {
-                for &lsn in older {
-                    let w_path = layout.wal_path(lsn);
-                    let records = WriteAheadLog::recover(&w_path)?.records;
-                    tracing::debug!(path=%w_path.display(), records = records.len(), "replaying non-persisted WAL");
+                for &file_id in older {
+                    // Tags warnings from `recover` with the WAL they came from
+                    let _span = tracing::warn_span!("recover_wal", file_id).entered();
+                    let wal_bytes = store.read_wal(file_id)?;
+                    let records = WriteAheadLog::recover(&wal_bytes).records;
+                    tracing::debug!(records = records.len(), "replaying non-persisted WAL");
                     let new_memtable = replay_wal(records, memtable_capacity);
-                    flush_memtable(&layout, &new_memtable, lsn)?
+                    flush_memtable(store, &new_memtable, file_id)?
                 }
 
                 // Reload most-recent WAL as the new master MemTable
-                let newest_path = layout.wal_path(newest);
-                let (wal, records) = WriteAheadLog::reopen(&newest_path)?;
-                tracing::debug!(path=%newest_path.display(), records = records.len(), "replaying latest WAL");
+                let _span = tracing::warn_span!("recover_wal", file_id = newest).entered();
+                let wal_file = store.open_wal(newest)?;
+                let (wal, records) = WriteAheadLog::reopen(wal_file)?;
+                tracing::debug!(records = records.len(), "replaying latest WAL");
                 master = replay_wal(records, memtable_capacity);
                 (wal, newest)
             }
             None => {
-                let new_lsn = ssts.last().map_or(0, |last| last + 1);
-                let wal_path = layout.wal_path(new_lsn);
-                let wal = WriteAheadLog::create(&wal_path)?;
-                (wal, new_lsn)
+                let new_file_id = ssts.last().map_or(0, |last| last + 1);
+                let wal = WriteAheadLog::new(store.create_wal(new_file_id)?);
+                (wal, new_file_id)
             }
         };
 
-        Ok((latest_lsn, master, wal))
+        Ok((latest_file_id, master, wal))
     }
 
     /// Inserts or overwrites `key` with `value`.
@@ -192,20 +160,20 @@ impl Driver {
     /// 3. Clears the current memtable
     /// 4. Reaps the old WAL file
     pub async fn flush_table(&mut self) -> Result<(), Error> {
-        let next_lsn = self.lsn + 1;
-        let next_wal_path = self.layout.wal_path(next_lsn);
-        let next_wal = WriteAheadLog::create(&next_wal_path)?;
-        if let Err(err) = flush_memtable(&self.layout, &self.master, self.lsn) {
-            let _ = fs::remove_file(&next_wal_path);
+        let next_file_id = self.file_id + 1;
+        let wal_file = self.data_dir.create_wal(next_file_id)?;
+        let next_wal = WriteAheadLog::new(wal_file);
+        if let Err(err) = flush_memtable(&self.data_dir, &self.master, self.file_id) {
+            let _ = self.data_dir.remove_wal(next_file_id);
             return Err(err);
         }
-        let old_wal_path = self.layout.wal_path(self.lsn);
+        let old_file_id = self.file_id;
         self.wal = next_wal;
-        self.lsn = next_lsn;
+        self.file_id = next_file_id;
         self.master.clear();
 
-        if let Err(err) = fs::remove_file(&old_wal_path) {
-            tracing::warn!(path = %old_wal_path.display(), %err, "unable to remove flushed WAL");
+        if let Err(err) = self.data_dir.remove_wal(old_file_id) {
+            tracing::warn!(file_id = old_file_id, %err, "unable to remove flushed WAL");
         }
         Ok(())
     }
@@ -220,8 +188,8 @@ impl Driver {
             Some(Value::Delete) => Ok(None),
             None => {
                 // TODO: Handle sst files that don't exist?
-                for i in (0..self.lsn).rev() {
-                    let entries = self.read_sst(i)?.entries;
+                for i in (0..self.file_id).rev() {
+                    let entries = SSTable::from_bytes(self.data_dir.read_sst(i)?)?.entries;
                     for entry in entries {
                         if &entry.key == key {
                             return Ok(match entry.value {
@@ -235,18 +203,12 @@ impl Driver {
             }
         }
     }
-
-    fn read_sst(&self, lsn: Lsn) -> Result<SSTable, Error> {
-        let ss_path = self.layout.sst_path(lsn);
-        let bytes = fs::read(&ss_path)?;
-        Ok(SSTable::from_bytes(bytes)?)
-    }
 }
 
-/// Writes `memtable` to `{lsn}.sst`.
-fn flush_memtable(layout: &Layout, memtable: &MemTable, lsn: Lsn) -> Result<(), Error> {
+/// Writes `memtable` to `{file_id}.sst`.
+fn flush_memtable(store: &DataDir, memtable: &MemTable, file_id: FileId) -> Result<(), Error> {
     let bytes = SSTable::from(memtable).into_bytes()?;
-    layout.write_sst(lsn, &bytes)?;
+    store.write_sst(file_id, &bytes)?;
 
     Ok(())
 }

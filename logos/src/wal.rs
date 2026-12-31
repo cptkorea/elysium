@@ -6,9 +6,8 @@
 //! a crash, the WAL is replayed to reconstruct the MemTable to its
 //! pre-crash state.
 use crate::{Entry, Error, codec};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Write};
 
 pub struct WriteAheadLog {
     file: File,
@@ -35,31 +34,22 @@ pub struct WalRecovery {
 }
 
 impl WriteAheadLog {
-    /// Creates a new, empty WAL file at `path`.
-    pub fn create(path: &Path) -> Result<Self, Error> {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(path)?;
-
-        // The fsync system call on Linux systems flushes the file to disk but
-        // does not flush the parent directory's entry mapping file_name -> inode
-        if let Some(dir) = path.parent() {
-            File::open(dir)?.sync_all()?;
-        }
-
-        Ok(Self { file, len: 0 })
+    /// Starts a new log in `file`, which must be empty and open for appending.
+    pub fn new(file: File) -> Self {
+        Self { file, len: 0 }
     }
 
-    /// Reopens an existing WAL for appending after replaying it.
+    /// Replays the log in `file`, then continues appending to it.
     ///
-    /// The file on disk is truncated to valid_len bytes to prevent writing
-    /// new records after a torn or corrupt segment.
-    pub fn reopen(path: &Path) -> Result<(Self, Vec<WalRecord>), Error> {
-        let WalRecovery { records, valid_len } = Self::recover(path)?;
-        let file = OpenOptions::new().append(true).open(&path)?;
+    /// `file` must be positioned at its start and open for reading and
+    /// appending. It is truncated to valid_len bytes to prevent writing new
+    /// records after a torn or corrupt segment.
+    pub fn reopen(mut file: File) -> Result<(Self, Vec<WalRecord>), Error> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let WalRecovery { records, valid_len } = Self::recover(&bytes);
 
-        if file.metadata()?.len() != valid_len {
+        if bytes.len() as u64 != valid_len {
             file.set_len(valid_len)?;
             file.sync_all()?;
         }
@@ -73,16 +63,10 @@ impl WriteAheadLog {
         ))
     }
 
-    /// Serializes a [`WalRecord`] and appends it to the log.
-    ///
-    /// The record is written as a 4-byte little-endian length prefix
-    /// followed by the encoded payload, then fsynced before returning.
+    /// Serializes a [`WalRecord`] and appends it to the log, fsyncing before
+    /// returning.
     pub fn append(&mut self, record: &WalRecord) -> Result<(), Error> {
-        let payload = codec::encode(record)?;
-
-        let mut buf = Vec::with_capacity(4 + payload.len());
-        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&payload);
+        let buf = encode_record(record)?;
 
         // TODO: write_all and sync_data failures should poison the WAL
         // and subsequent writes should be blocked
@@ -97,17 +81,16 @@ impl WriteAheadLog {
         Ok(())
     }
 
-    /// Reads the WAL file at `path`, returning all valid records and the
-    /// byte length they occupy.
+    /// Decodes the contents of a WAL file, returning all valid records and
+    /// the byte length they occupy.
     ///
-    /// Records are read sequentially from the start of the file. If the
-    /// file ends with a partially-written or undecodable record (e.g. due
-    /// to a crash mid-write), reading stops there and a warning is logged.
+    /// Records are read sequentially from the start of `bytes`. If they
+    /// end with a partially-written or undecodable record (e.g. due to a
+    /// crash mid-write), reading stops there and a warning is logged.
     ///
     /// All complete records before it are still returned, and
     /// [`WalRecovery::valid_len`] marks where the damaged tail begins.
-    pub fn recover(path: &Path) -> Result<WalRecovery, Error> {
-        let bytes = fs::read(path)?;
+    pub fn recover(bytes: &[u8]) -> WalRecovery {
         let mut records = Vec::new();
         let mut pos = 0;
 
@@ -115,33 +98,46 @@ impl WriteAheadLog {
         // or corrupt record.
         while pos < bytes.len() {
             let Some(len_buf) = bytes.get(pos..pos + 4) else {
-                tracing::warn!(path = %path.display(), valid_len = pos, "discarding torn WAL length prefix");
+                tracing::warn!(valid_len = pos, "discarding torn WAL length prefix");
                 break;
             };
             let len = u32::from_le_bytes(len_buf.try_into().unwrap()) as usize;
             let Some(payload) = bytes.get(pos + 4..pos + 4 + len) else {
-                tracing::warn!(path = %path.display(), valid_len = pos, len, "discarding torn WAL record");
+                tracing::warn!(valid_len = pos, len, "discarding torn WAL record");
                 break;
             };
             let Ok(record) = codec::decode::<WalRecord>(payload) else {
-                tracing::warn!(path = %path.display(), valid_len = pos, len, "discarding corrupt WAL record");
+                tracing::warn!(valid_len = pos, len, "discarding corrupt WAL record");
                 break;
             };
             records.push(record);
             pos += 4 + len;
         }
 
-        Ok(WalRecovery {
+        WalRecovery {
             records,
             valid_len: pos as u64,
-        })
+        }
     }
+}
+
+/// Encodes `record` as it appears in the log: a 4-byte little-endian length
+/// prefix followed by the encoded payload.
+fn encode_record(record: &WalRecord) -> Result<Vec<u8>, Error> {
+    let payload = codec::encode(record)?;
+
+    let mut buf = Vec::with_capacity(4 + payload.len());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&payload);
+    Ok(buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Value;
+    use std::fs::{self, OpenOptions};
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     fn put(key: &str, value: u32) -> WalRecord {
@@ -158,207 +154,144 @@ mod tests {
         }
     }
 
-    fn file_len(path: &Path) -> u64 {
-        fs::metadata(path).unwrap().len()
+    /// Returns a temp directory and the path of a log inside it.
+    fn temp_log() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wal.log");
+        (dir, path)
     }
 
-    /// Writes a WAL containing a single `put("good", 1)` record and returns
-    /// the file length at that point, i.e. the expected `valid_len`.
-    fn write_one_good_record(path: &Path) -> u64 {
-        let mut wal = WriteAheadLog::create(path).unwrap();
-        wal.append(&put("good", 1)).unwrap();
-        file_len(path)
+    /// Opens `path` for reading and appending, creating it if needed.
+    fn open(path: &Path) -> File {
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Asserts that `tail` is discarded when it follows a complete record.
+    fn assert_tail_discarded(tail: &[u8]) {
+        let good = encode_record(&put("good", 1)).unwrap();
+        let bytes = [&good[..], tail].concat();
+
+        let recovery = WriteAheadLog::recover(&bytes);
+        assert_eq!(recovery.records, vec![put("good", 1)]);
+        assert_eq!(recovery.valid_len, good.len() as u64);
     }
 
     #[test]
     fn append_and_recover() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
+        let (_dir, path) = temp_log();
 
-        {
-            let mut wal = WriteAheadLog::create(&path).unwrap();
-            wal.append(&put("k1", 1)).unwrap();
-            wal.append(&del("k2")).unwrap();
-            wal.append(&put("k3", 3)).unwrap();
-        }
+        let mut wal = WriteAheadLog::new(open(&path));
+        wal.append(&put("k1", 1)).unwrap();
+        wal.append(&del("k2")).unwrap();
+        wal.append(&put("k3", 3)).unwrap();
 
-        let recovery = WriteAheadLog::recover(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let recovery = WriteAheadLog::recover(&bytes);
         assert_eq!(
             recovery.records,
             vec![put("k1", 1), del("k2"), put("k3", 3)]
         );
-        assert_eq!(recovery.valid_len, file_len(&path));
+        assert_eq!(recovery.valid_len, bytes.len() as u64);
+        assert_eq!(wal.len, bytes.len() as u64);
     }
 
     #[test]
-    fn recover_missing_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("nonexistent.wal");
-
-        assert!(WriteAheadLog::recover(&path).is_err());
+    fn recover_empty() {
+        let recovery = WriteAheadLog::recover(&[]);
+        assert!(recovery.records.is_empty());
+        assert_eq!(recovery.valid_len, 0);
     }
 
     #[test]
     fn recover_torn_first_record() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-
         // A crash during the very first append leaves only part of the
         // length prefix on disk.
-        fs::write(&path, [0x08, 0x00]).unwrap();
-
-        let recovery = WriteAheadLog::recover(&path).unwrap();
+        let recovery = WriteAheadLog::recover(&[0x08, 0x00]);
         assert!(recovery.records.is_empty());
         assert_eq!(recovery.valid_len, 0);
     }
 
     #[test]
     fn recover_truncated_record() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-
-        let good_len = write_one_good_record(&path);
-
-        // Append garbage bytes that look like a partial record.
-        {
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(&100u32.to_le_bytes()).unwrap();
-            file.write_all(b"short").unwrap();
-        }
-
-        let recovery = WriteAheadLog::recover(&path).unwrap();
-        assert_eq!(recovery.records, vec![put("good", 1)]);
-        assert_eq!(recovery.valid_len, good_len);
-    }
-
-    #[test]
-    fn recover_empty_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-
-        WriteAheadLog::create(&path).unwrap();
-
-        let records = WriteAheadLog::recover(&path).unwrap().records;
-        assert!(records.is_empty());
+        // The length prefix promises more bytes than follow it.
+        assert_tail_discarded(&[&100u32.to_le_bytes()[..], b"short"].concat());
     }
 
     #[test]
     fn recover_truncated_length_prefix() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-
-        let good_len = write_one_good_record(&path);
-
-        // Append only 2 of the 4 length-prefix bytes.
-        {
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(&[0x10, 0x00]).unwrap();
-        }
-
-        let recovery = WriteAheadLog::recover(&path).unwrap();
-        assert_eq!(recovery.records, vec![put("good", 1)]);
-        assert_eq!(recovery.valid_len, good_len);
+        // Only 2 of the 4 length-prefix bytes.
+        assert_tail_discarded(&[0x10, 0x00]);
     }
 
     #[test]
     fn recover_corrupt_payload() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
+        // A valid length prefix followed by garbage that bincode cannot
+        // deserialize.
+        let garbage = b"this is not valid bincode data!!";
+        assert_tail_discarded(&[&(garbage.len() as u32).to_le_bytes()[..], garbage].concat());
+    }
 
-        let good_len = write_one_good_record(&path);
+    #[test]
+    fn recover_large_key() {
+        let record = put(&"k".repeat(1_000_000), 42);
+        let bytes = encode_record(&record).unwrap();
 
-        // Write a valid length prefix followed by garbage that bincode
-        // cannot deserialize.
-        {
-            let garbage = b"this is not valid bincode data!!";
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(&(garbage.len() as u32).to_le_bytes())
-                .unwrap();
-            file.write_all(garbage).unwrap();
-        }
-
-        let recovery = WriteAheadLog::recover(&path).unwrap();
-        assert_eq!(recovery.records, vec![put("good", 1)]);
-        assert_eq!(recovery.valid_len, good_len);
+        let recovery = WriteAheadLog::recover(&bytes);
+        assert_eq!(recovery.records, vec![record]);
+        assert_eq!(recovery.valid_len, bytes.len() as u64);
     }
 
     #[test]
     fn reopen_clean_log() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-
+        let (_dir, path) = temp_log();
         {
-            let mut wal = WriteAheadLog::create(&path).unwrap();
+            let mut wal = WriteAheadLog::new(open(&path));
             wal.append(&put("k1", 1)).unwrap();
             wal.append(&del("k2")).unwrap();
         }
-        let len_before = file_len(&path);
+        let before = fs::read(&path).unwrap();
 
-        let (mut wal, records) = WriteAheadLog::reopen(&path).unwrap();
+        let (mut wal, records) = WriteAheadLog::reopen(open(&path)).unwrap();
         assert_eq!(records, vec![put("k1", 1), del("k2")]);
-        assert_eq!(wal.len, len_before);
-        assert_eq!(file_len(&path), len_before);
+        assert_eq!(wal.len, before.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), before);
 
         wal.append(&put("k3", 3)).unwrap();
-        assert_eq!(wal.len, file_len(&path));
-        drop(wal);
 
-        let recovery = WriteAheadLog::recover(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(wal.len, bytes.len() as u64);
+        let recovery = WriteAheadLog::recover(&bytes);
         assert_eq!(
             recovery.records,
             vec![put("k1", 1), del("k2"), put("k3", 3)]
         );
-        assert_eq!(recovery.valid_len, file_len(&path));
+        assert_eq!(recovery.valid_len, bytes.len() as u64);
     }
 
     #[test]
     fn reopen_truncates_torn_tail() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
+        let (_dir, path) = temp_log();
+        let good = encode_record(&put("good", 1)).unwrap();
+        let torn = [&good[..], &100u32.to_le_bytes(), b"short"].concat();
+        fs::write(&path, torn).unwrap();
 
-        let good_len = write_one_good_record(&path);
-        {
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(&100u32.to_le_bytes()).unwrap();
-            file.write_all(b"short").unwrap();
-        }
-
-        let (mut wal, records) = WriteAheadLog::reopen(&path).unwrap();
+        let (mut wal, records) = WriteAheadLog::reopen(open(&path)).unwrap();
         assert_eq!(records, vec![put("good", 1)]);
-        assert_eq!(wal.len, good_len);
-        assert_eq!(file_len(&path), good_len);
+        assert_eq!(wal.len, good.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), good);
 
         // Without the truncation, this record would land after the torn
         // bytes and be lost on the next recovery.
         wal.append(&put("after", 2)).unwrap();
-        drop(wal);
 
-        let recovery = WriteAheadLog::recover(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let recovery = WriteAheadLog::recover(&bytes);
         assert_eq!(recovery.records, vec![put("good", 1), put("after", 2)]);
-        assert_eq!(recovery.valid_len, file_len(&path));
-    }
-
-    #[test]
-    fn reopen_missing_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("nonexistent.wal");
-
-        assert!(WriteAheadLog::reopen(&path).is_err());
-    }
-
-    #[test]
-    fn large_key() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("wal.log");
-        let big_key = "k".repeat(1_000_000);
-
-        {
-            let mut wal = WriteAheadLog::create(&path).unwrap();
-            wal.append(&put(&big_key, 42)).unwrap();
-        }
-
-        let recovery = WriteAheadLog::recover(&path).unwrap();
-        assert_eq!(recovery.records, vec![put(&big_key, 42)]);
-        assert_eq!(recovery.valid_len, file_len(&path));
+        assert_eq!(recovery.valid_len, bytes.len() as u64);
     }
 }

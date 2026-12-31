@@ -5,6 +5,7 @@ mod codec;
 pub mod driver;
 mod layout;
 pub mod memtable;
+mod sst;
 mod wal;
 // #[path = "sorted-store.rs"]
 // pub mod sorted_store;
