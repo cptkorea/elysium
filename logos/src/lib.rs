@@ -4,8 +4,9 @@ use thiserror::Error;
 mod codec;
 pub mod driver;
 mod layout;
+mod manifest;
 pub mod memtable;
-mod sst;
+mod table;
 mod wal;
 // #[path = "sorted-store.rs"]
 // pub mod sorted_store;
@@ -24,6 +25,8 @@ pub enum Value {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("startup error")]
+    StartupError,
     #[error("bincode error")]
     BincodeError,
     #[error("i/o error")]

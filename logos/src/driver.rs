@@ -13,8 +13,9 @@
 use std::path::Path;
 
 use crate::layout::{DataDir, DirListing};
+use crate::manifest::{Manifest, TableMeta};
 use crate::memtable::MemTable;
-use crate::sst::SSTable;
+use crate::table::SSTable;
 use crate::wal::WriteAheadLog;
 use crate::{Entry, Error, FileId, Value};
 
@@ -24,6 +25,7 @@ pub struct Driver {
     master: MemTable,
     wal: WriteAheadLog,
     data_dir: DataDir,
+    manifest: Manifest,
 }
 
 #[bon]
@@ -39,12 +41,13 @@ impl Driver {
         data_dir: &Path,
     ) -> Result<Self, Error> {
         let store = DataDir::open(data_dir)?;
-        let (master, wal) = Self::recover(&store, memtable_capacity)?;
+        let (master, wal, manifest) = Self::recover(&store, memtable_capacity)?;
 
         Ok(Self {
             master,
             wal,
             data_dir: store,
+            manifest,
         })
     }
 
@@ -53,23 +56,39 @@ impl Driver {
     /// 2. Delete stale WAL files that have already been flushed + uncommitted tmp files
     /// 3. Replay remaining WAL files in ascending order
     fn recover(
-        store: &DataDir,
+        dir: &DataDir,
         memtable_capacity: usize,
-    ) -> Result<(MemTable, WriteAheadLog), Error> {
+    ) -> Result<(MemTable, WriteAheadLog, Manifest), Error> {
+        let manifest = dir.read_manifest()?;
+
         // 1. Scan directory and collect SST and WAL files
-        let DirListing { ssts, wals } = store.scan()?;
+        let DirListing { ssts, wals } = dir.scan()?;
+
+        if manifest.is_none() && (!wals.is_empty() || !ssts.is_empty()) {
+            return Err(Error::StartupError);
+        }
+
+        let manifest = match manifest {
+            Some(m) => m,
+            None => {
+                let manifest = Manifest::default();
+                dir.write_manifest(&manifest.into_bytes()?)?;
+                manifest
+            }
+        };
 
         // 2. Find .wal files that have not been flushed to disk
-        let (stale, pending): (Vec<FileId>, Vec<FileId>) = wals
-            .into_iter()
-            .partition(|file_id| ssts.binary_search(file_id).is_ok());
+        let (stale, pending): (Vec<FileId>, Vec<FileId>) =
+            wals.into_iter().partition(|&id| id < manifest.min_wal);
 
         for file_id in stale {
-            if let Err(err) = store.remove_wal(file_id) {
+            if let Err(err) = dir.remove_wal(file_id) {
                 tracing::error!(file_id, %err, "unable to remove stale WAL");
             }
         }
-        store.remove_tmp_files()?;
+        if let Err(err) = dir.remove_tmp_files() {
+            tracing::error!(%err, "error removing tmp files");
+        };
 
         // 3. Replay all pending WALs in ascending order by writing to MemTable, then flushing
         fn replay_wal(records: Vec<Entry>, memtable_capacity: usize) -> MemTable {
@@ -84,34 +103,20 @@ impl Driver {
             memtable
         }
 
-        let mut master = MemTable::builder().capacity(memtable_capacity).build();
-        let wal = match pending.split_last() {
-            Some((&newest_id, older)) => {
-                for &file_id in older {
-                    // Tags warnings from `recover` with the WAL they came from
-                    let _span = tracing::warn_span!("recover_wal", file_id).entered();
-                    let wal_bytes = store.read_wal(file_id)?;
-                    let records = WriteAheadLog::recover(&wal_bytes).records;
-                    tracing::debug!(records = records.len(), "replaying non-persisted WAL");
-                    let new_memtable = replay_wal(records, memtable_capacity);
-                    flush_memtable(store, &new_memtable, file_id)?
-                }
-
-                // Reload most-recent WAL as the new master MemTable
-                let _span = tracing::warn_span!("recover_wal", file_id = newest_id).entered();
-                let wal_file = store.open_wal(newest_id)?;
-                let (wal, records) = WriteAheadLog::reopen(newest_id, wal_file)?;
-                tracing::debug!(records = records.len(), "replaying latest WAL");
-                master = replay_wal(records, memtable_capacity);
-                wal
+        let (wal, records) = match pending.as_slice() {
+            [] => {
+                let new_file_id = manifest.min_wal;
+                (
+                    WriteAheadLog::new(new_file_id, dir.create_wal(new_file_id)?),
+                    Vec::new(),
+                )
             }
-            None => {
-                let new_file_id = ssts.last().map_or(0, |last| last + 1);
-                WriteAheadLog::new(new_file_id, store.create_wal(new_file_id)?)
-            }
+            &[id] => WriteAheadLog::reopen(id, dir.open_wal(id)?)?,
+            _ => return Err(Error::StartupError),
         };
+        let master = replay_wal(records, memtable_capacity);
 
-        Ok((master, wal))
+        Ok((master, wal, manifest))
     }
 
     /// Inserts or overwrites `key` with `value`.
@@ -157,22 +162,23 @@ impl Driver {
     /// 3. Clears the current memtable
     /// 4. Reaps the old WAL file
     pub async fn flush_table(&mut self) -> Result<(), Error> {
-        let active_file_id = self.wal.id;
-        let next_file_id = active_file_id + 1;
+        let old_id = self.wal.id;
+        let next_id = self.manifest.next_file_id;
 
-        let wal_file = self.data_dir.create_wal(next_file_id)?;
-        let next_wal = WriteAheadLog::new(next_file_id, wal_file);
+        let table = flush_memtable(&self.data_dir, &self.master, old_id)?;
+        let next = self.manifest.with_flush(table, next_id);
+        self.data_dir.write_manifest(&next.into_bytes()?)?;
+        self.manifest = next;
 
-        if let Err(err) = flush_memtable(&self.data_dir, &self.master, active_file_id) {
-            let _ = self.data_dir.remove_wal(next_file_id);
-            return Err(err);
-        }
+        let wal_file = self.data_dir.create_wal(next_id)?;
+        let next_wal = WriteAheadLog::new(next_id, wal_file);
         self.wal = next_wal;
         self.master.clear();
 
-        if let Err(err) = self.data_dir.remove_wal(active_file_id) {
-            tracing::warn!(file_id = active_file_id, %err, "unable to remove flushed WAL");
+        if let Err(err) = self.data_dir.remove_wal(old_id) {
+            tracing::warn!(file_id = old_id, %err, "unable to remove flushed WAL");
         }
+
         Ok(())
     }
 
@@ -185,10 +191,13 @@ impl Driver {
             Some(Value::Put(v)) => Ok(Some(v)),
             Some(Value::Delete) => Ok(None),
             None => {
-                // TODO: Handle sst files that don't exist?
-                for i in (0..self.wal.id).rev() {
-                    let entries = SSTable::from_bytes(self.data_dir.read_sst(i)?)?.entries;
-                    for entry in entries {
+                for table in self.manifest.tables() {
+                    if !table.may_contain(key) {
+                        continue;
+                    }
+
+                    let sst = self.data_dir.read_sst(table.id)?;
+                    for entry in sst.entries {
                         if &entry.key == key {
                             return Ok(match entry.value {
                                 Value::Put(p) => Some(p),
@@ -197,6 +206,7 @@ impl Driver {
                         }
                     }
                 }
+
                 Ok(None)
             }
         }
@@ -204,9 +214,30 @@ impl Driver {
 }
 
 /// Writes `memtable` to `{file_id}.sst`.
-fn flush_memtable(store: &DataDir, memtable: &MemTable, file_id: FileId) -> Result<(), Error> {
-    let bytes = SSTable::from(memtable).into_bytes()?;
+fn flush_memtable(
+    store: &DataDir,
+    memtable: &MemTable,
+    file_id: FileId,
+) -> Result<TableMeta, Error> {
+    let sst = SSTable::from(memtable);
+    let bytes = sst.into_bytes()?;
     store.write_sst(file_id, &bytes)?;
 
-    Ok(())
+    let min_key = sst
+        .entries
+        .first()
+        .map(|e| e.key.clone())
+        .unwrap_or_default();
+    let max_key = sst
+        .entries
+        .last()
+        .map(|e| e.key.clone())
+        .unwrap_or_default();
+
+    Ok(TableMeta {
+        id: file_id,
+        size_bytes: bytes.len() as u64,
+        min_key,
+        max_key,
+    })
 }

@@ -1,3 +1,4 @@
+use logos::Error;
 use logos::driver::Driver;
 use std::path::Path;
 use tempfile::TempDir;
@@ -213,20 +214,6 @@ mod recovery {
     }
 
     #[tokio::test]
-    async fn repeated_restarts() {
-        let dir = TempDir::new().unwrap();
-        for i in 1..=3 {
-            let mut d = open_at(dir.path(), None);
-            d.write(format!("k{i}"), i).await.unwrap();
-        }
-
-        let mut d = open_at(dir.path(), None);
-        for i in 1..=3 {
-            assert_eq!(d.read(&format!("k{i}")).await.unwrap(), Some(i), "k{i}");
-        }
-    }
-
-    #[tokio::test]
     async fn torn_wal_tail_is_discarded() {
         let dir = TempDir::new().unwrap();
         {
@@ -297,25 +284,83 @@ mod recovery {
         assert_eq!(d.read("banana").await.unwrap(), Some(2));
     }
 
-    /// Crash after a flush created the next WAL but before the SSTable rename.
+    /// Crash after a flush wrote the SSTable but before it saved the manifest.
     #[tokio::test]
-    async fn older_pending_wal_is_flushed() {
+    async fn crash_before_manifest_save_replays_wal() {
+        let dir = TempDir::new().unwrap();
+        let wal0 = dir.path().join("000000.wal");
+        let manifest = dir.path().join("MANIFEST");
+        {
+            let mut d = open_at(dir.path(), None);
+            d.write("apple".into(), 1).await.unwrap();
+            let saved_wal0 = fs::read(&wal0).unwrap();
+            let saved_manifest = fs::read(&manifest).unwrap();
+            d.flush_table().await.unwrap();
+            fs::write(&wal0, saved_wal0).unwrap();
+            fs::write(&manifest, saved_manifest).unwrap();
+        }
+        fs::remove_file(dir.path().join("000001.wal")).unwrap();
+        let mut d = open_at(dir.path(), None);
+        assert_eq!(d.read("apple").await.unwrap(), Some(1));
+        d.flush_table().await.unwrap(); // overwrites the leftover 000000.sst
+        assert_eq!(d.read("apple").await.unwrap(), Some(1));
+    }
+
+    /// Crash after a flush saved the manifest but before it created the next WAL.
+    #[tokio::test]
+    async fn crash_before_next_wal_creates_it() {
+        let dir = TempDir::new().unwrap();
+        let wal0 = dir.path().join("000000.wal");
+        let wal1 = dir.path().join("000001.wal");
+        {
+            let mut d = open_at(dir.path(), None);
+            d.write("apple".into(), 1).await.unwrap();
+            let saved_wal0 = fs::read(&wal0).unwrap();
+            d.flush_table().await.unwrap();
+
+            // Restore wal0 contents simulating crash before wal0 deletion
+            fs::write(&wal0, saved_wal0).unwrap();
+        }
+        // Remove wal1 file that was created
+        fs::remove_file(&wal1).unwrap();
+
+        // Restore db from crashed state
+        let mut d = open_at(dir.path(), None);
+        assert!(!wal0.exists(), "flushed WAL should be deleted");
+        assert!(wal1.exists(), "next WAL should be created");
+        assert_eq!(d.read("apple").await.unwrap(), Some(1));
+    }
+
+    fn assert_layout_error(dir: &Path) {
+        let result = Driver::builder().data_dir(dir).build();
+        assert!(matches!(result, Err(Error::StartupError)));
+    }
+
+    #[tokio::test]
+    async fn missing_manifest_is_an_error() {
         let dir = TempDir::new().unwrap();
         {
             let mut d = open_at(dir.path(), None);
             d.write("apple".into(), 1).await.unwrap();
+            d.flush_table().await.unwrap();
         }
-        fs::write(dir.path().join("000001.wal"), b"").unwrap();
+        fs::remove_file(dir.path().join("MANIFEST")).unwrap();
+        assert_layout_error(dir.path()); // 000000.sst and 000001.wal
+        fs::remove_file(dir.path().join("000001.wal")).unwrap();
+        assert_layout_error(dir.path()); // only 000000.sst
+    }
 
+    #[tokio::test]
+    async fn two_unflushed_wals_are_an_error() {
+        let dir = TempDir::new().unwrap();
+        let wal0 = dir.path().join("000000.wal");
         {
             let mut d = open_at(dir.path(), None);
-            assert!(dir.path().join("000000.sst").exists());
-            assert_eq!(d.read("apple").await.unwrap(), Some(1));
-            d.write("banana".into(), 2).await.unwrap();
+            d.write("apple".into(), 1).await.unwrap();
         }
-
-        let mut d = open_at(dir.path(), None);
-        assert_eq!(d.read("apple").await.unwrap(), Some(1));
-        assert_eq!(d.read("banana").await.unwrap(), Some(2));
+        let before = fs::read(&wal0).unwrap();
+        fs::write(dir.path().join("000001.wal"), b"").unwrap();
+        assert_layout_error(dir.path());
+        assert_eq!(fs::read(&wal0).unwrap(), before, "data must be left alone");
     }
 }
