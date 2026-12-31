@@ -31,3 +31,7 @@ pub enum Error {
     #[error("memtable full")]
     MemTableFull,
 }
+
+/// File number shared by a memtable's WAL (`{file_id}.wal`) and the SSTable it is
+/// flushed to (`{file_id}.sst`). Allocated in increasing order.
+pub(crate) type FileId = u64;

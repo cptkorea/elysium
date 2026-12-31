@@ -5,14 +5,15 @@
 //! disk *before* it is applied to the in-memory MemTable. On startup after
 //! a crash, the WAL is replayed to reconstruct the MemTable to its
 //! pre-crash state.
-use crate::{Entry, Error, codec};
+use crate::{Entry, Error, FileId, codec};
 use std::fs::File;
 use std::io::{Read, Write};
 
 pub struct WriteAheadLog {
+    pub(crate) id: FileId,
     file: File,
     /// The length of the WAL up to the last complete record in bytes
-    len: u64,
+    pub(crate) len: u64,
 }
 
 // Alias the common Entry datatype as a record to store in the WAL
@@ -35,8 +36,8 @@ pub struct WalRecovery {
 
 impl WriteAheadLog {
     /// Starts a new log in `file`, which must be empty and open for appending.
-    pub fn new(file: File) -> Self {
-        Self { file, len: 0 }
+    pub fn new(id: FileId, file: File) -> Self {
+        Self { id, file, len: 0 }
     }
 
     /// Replays the log in `file`, then continues appending to it.
@@ -44,7 +45,7 @@ impl WriteAheadLog {
     /// `file` must be positioned at its start and open for reading and
     /// appending. It is truncated to valid_len bytes to prevent writing new
     /// records after a torn or corrupt segment.
-    pub fn reopen(mut file: File) -> Result<(Self, Vec<WalRecord>), Error> {
+    pub fn reopen(id: FileId, mut file: File) -> Result<(Self, Vec<WalRecord>), Error> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let WalRecovery { records, valid_len } = Self::recover(&bytes);
@@ -56,6 +57,7 @@ impl WriteAheadLog {
 
         Ok((
             Self {
+                id,
                 file,
                 len: valid_len,
             },
@@ -140,6 +142,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
+    const WAL_ID: FileId = 0;
+
     fn put(key: &str, value: u32) -> WalRecord {
         WalRecord {
             key: key.to_string(),
@@ -185,7 +189,7 @@ mod tests {
     fn append_and_recover() {
         let (_dir, path) = temp_log();
 
-        let mut wal = WriteAheadLog::new(open(&path));
+        let mut wal = WriteAheadLog::new(WAL_ID, open(&path));
         wal.append(&put("k1", 1)).unwrap();
         wal.append(&del("k2")).unwrap();
         wal.append(&put("k3", 3)).unwrap();
@@ -250,13 +254,13 @@ mod tests {
     fn reopen_clean_log() {
         let (_dir, path) = temp_log();
         {
-            let mut wal = WriteAheadLog::new(open(&path));
+            let mut wal = WriteAheadLog::new(WAL_ID, open(&path));
             wal.append(&put("k1", 1)).unwrap();
             wal.append(&del("k2")).unwrap();
         }
         let before = fs::read(&path).unwrap();
 
-        let (mut wal, records) = WriteAheadLog::reopen(open(&path)).unwrap();
+        let (mut wal, records) = WriteAheadLog::reopen(WAL_ID, open(&path)).unwrap();
         assert_eq!(records, vec![put("k1", 1), del("k2")]);
         assert_eq!(wal.len, before.len() as u64);
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -280,7 +284,7 @@ mod tests {
         let torn = [&good[..], &100u32.to_le_bytes(), b"short"].concat();
         fs::write(&path, torn).unwrap();
 
-        let (mut wal, records) = WriteAheadLog::reopen(open(&path)).unwrap();
+        let (mut wal, records) = WriteAheadLog::reopen(WAL_ID, open(&path)).unwrap();
         assert_eq!(records, vec![put("good", 1)]);
         assert_eq!(wal.len, good.len() as u64);
         assert_eq!(fs::read(&path).unwrap(), good);

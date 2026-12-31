@@ -1,3 +1,4 @@
+use crate::FileId;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -6,10 +7,8 @@ use std::path::{Path, PathBuf};
 const WAL_EXT: &str = ".wal";
 const SST_EXT: &str = ".sst";
 const TMP_EXT: &str = ".tmp";
-
-/// File number shared by a memtable's WAL (`{file_id}.wal`) and the SSTable it is
-/// flushed to (`{file_id}.sst`). Allocated in increasing order.
-pub(crate) type FileId = u64;
+const MANIFEST: &str = "MANIFEST";
+const TMP_MANIFEST: &str = "MANIFEST.tmp";
 
 /// A file found in the data directory, classified by its name.
 #[derive(Debug, PartialEq)]

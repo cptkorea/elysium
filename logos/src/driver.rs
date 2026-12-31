@@ -12,11 +12,11 @@
 //! Existing SSTables in `data_dir` are left on disk and ignored.
 use std::path::Path;
 
-use crate::layout::{DataDir, DirListing, FileId};
+use crate::layout::{DataDir, DirListing};
 use crate::memtable::MemTable;
 use crate::sst::SSTable;
 use crate::wal::WriteAheadLog;
-use crate::{Entry, Error, Value};
+use crate::{Entry, Error, FileId, Value};
 
 use bon::bon;
 
@@ -24,7 +24,6 @@ pub struct Driver {
     master: MemTable,
     wal: WriteAheadLog,
     data_dir: DataDir,
-    file_id: FileId,
 }
 
 #[bon]
@@ -40,13 +39,12 @@ impl Driver {
         data_dir: &Path,
     ) -> Result<Self, Error> {
         let store = DataDir::open(data_dir)?;
-        let (latest_file_id, master, wal) = Self::recover(&store, memtable_capacity)?;
+        let (master, wal) = Self::recover(&store, memtable_capacity)?;
 
         Ok(Self {
             master,
             wal,
             data_dir: store,
-            file_id: latest_file_id,
         })
     }
 
@@ -57,7 +55,7 @@ impl Driver {
     fn recover(
         store: &DataDir,
         memtable_capacity: usize,
-    ) -> Result<(FileId, MemTable, WriteAheadLog), Error> {
+    ) -> Result<(MemTable, WriteAheadLog), Error> {
         // 1. Scan directory and collect SST and WAL files
         let DirListing { ssts, wals } = store.scan()?;
 
@@ -87,8 +85,8 @@ impl Driver {
         }
 
         let mut master = MemTable::builder().capacity(memtable_capacity).build();
-        let (wal, latest_file_id) = match pending.split_last() {
-            Some((&newest, older)) => {
+        let wal = match pending.split_last() {
+            Some((&newest_id, older)) => {
                 for &file_id in older {
                     // Tags warnings from `recover` with the WAL they came from
                     let _span = tracing::warn_span!("recover_wal", file_id).entered();
@@ -100,21 +98,20 @@ impl Driver {
                 }
 
                 // Reload most-recent WAL as the new master MemTable
-                let _span = tracing::warn_span!("recover_wal", file_id = newest).entered();
-                let wal_file = store.open_wal(newest)?;
-                let (wal, records) = WriteAheadLog::reopen(wal_file)?;
+                let _span = tracing::warn_span!("recover_wal", file_id = newest_id).entered();
+                let wal_file = store.open_wal(newest_id)?;
+                let (wal, records) = WriteAheadLog::reopen(newest_id, wal_file)?;
                 tracing::debug!(records = records.len(), "replaying latest WAL");
                 master = replay_wal(records, memtable_capacity);
-                (wal, newest)
+                wal
             }
             None => {
                 let new_file_id = ssts.last().map_or(0, |last| last + 1);
-                let wal = WriteAheadLog::new(store.create_wal(new_file_id)?);
-                (wal, new_file_id)
+                WriteAheadLog::new(new_file_id, store.create_wal(new_file_id)?)
             }
         };
 
-        Ok((latest_file_id, master, wal))
+        Ok((master, wal))
     }
 
     /// Inserts or overwrites `key` with `value`.
@@ -160,20 +157,21 @@ impl Driver {
     /// 3. Clears the current memtable
     /// 4. Reaps the old WAL file
     pub async fn flush_table(&mut self) -> Result<(), Error> {
-        let next_file_id = self.file_id + 1;
+        let active_file_id = self.wal.id;
+        let next_file_id = active_file_id + 1;
+
         let wal_file = self.data_dir.create_wal(next_file_id)?;
-        let next_wal = WriteAheadLog::new(wal_file);
-        if let Err(err) = flush_memtable(&self.data_dir, &self.master, self.file_id) {
+        let next_wal = WriteAheadLog::new(next_file_id, wal_file);
+
+        if let Err(err) = flush_memtable(&self.data_dir, &self.master, active_file_id) {
             let _ = self.data_dir.remove_wal(next_file_id);
             return Err(err);
         }
-        let old_file_id = self.file_id;
         self.wal = next_wal;
-        self.file_id = next_file_id;
         self.master.clear();
 
-        if let Err(err) = self.data_dir.remove_wal(old_file_id) {
-            tracing::warn!(file_id = old_file_id, %err, "unable to remove flushed WAL");
+        if let Err(err) = self.data_dir.remove_wal(active_file_id) {
+            tracing::warn!(file_id = active_file_id, %err, "unable to remove flushed WAL");
         }
         Ok(())
     }
@@ -188,7 +186,7 @@ impl Driver {
             Some(Value::Delete) => Ok(None),
             None => {
                 // TODO: Handle sst files that don't exist?
-                for i in (0..self.file_id).rev() {
+                for i in (0..self.wal.id).rev() {
                     let entries = SSTable::from_bytes(self.data_dir.read_sst(i)?)?.entries;
                     for entry in entries {
                         if &entry.key == key {
